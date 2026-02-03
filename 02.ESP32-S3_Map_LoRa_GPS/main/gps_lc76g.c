@@ -1,4 +1,4 @@
-/* LC76G GPS module implementation */
+/* L76K GPS module implementation */
 
 #include "gps_lc76g.h"
 #include <string.h>
@@ -13,7 +13,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
-static const char *TAG = "GPS_LC76G";
+static const char *TAG = "GPS_L76K";
 
 static bool gps_initialized = false;
 static gps_data_t current_gps_data = {0};
@@ -168,6 +168,8 @@ static void parse_gga(const char *sentence)
 {
     char field[32];
 
+    ESP_LOGD(TAG, "Parsing GGA sentence");
+
     if (get_nmea_field(sentence, 1, field, sizeof(field))) {
         parse_nmea_time(field, &current_gps_data.datetime);
     }
@@ -176,6 +178,7 @@ static void parse_gga(const char *sentence)
         char dir[2];
         if (get_nmea_field(sentence, 3, dir, sizeof(dir))) {
             current_gps_data.latitude = nmea_to_degrees(field, dir[0]);
+            ESP_LOGI(TAG, "🌍 Latitude: %s %c = %.8f", field, dir[0], current_gps_data.latitude);
         }
     }
 
@@ -183,16 +186,19 @@ static void parse_gga(const char *sentence)
         char dir[2];
         if (get_nmea_field(sentence, 5, dir, sizeof(dir))) {
             current_gps_data.longitude = nmea_to_degrees(field, dir[0]);
+            ESP_LOGI(TAG, "🌍 Longitude: %s %c = %.8f", field, dir[0], current_gps_data.longitude);
         }
     }
 
     if (get_nmea_field(sentence, 6, field, sizeof(field))) {
         current_gps_data.fix_quality = (gps_quality_t)atoi(field);
         current_gps_data.valid = (current_gps_data.fix_quality > GPS_QUALITY_INVALID);
+        ESP_LOGI(TAG, "🛰️ Fix Quality: %d, Valid: %s", current_gps_data.fix_quality, current_gps_data.valid ? "YES" : "NO");
     }
 
     if (get_nmea_field(sentence, 7, field, sizeof(field))) {
         current_gps_data.satellites_used = atoi(field);
+        ESP_LOGI(TAG, "📡 Satellites Used: %d", current_gps_data.satellites_used);
     }
 
     if (get_nmea_field(sentence, 8, field, sizeof(field))) {
@@ -212,6 +218,8 @@ static void parse_rmc(const char *sentence)
 {
     char field[32];
 
+    ESP_LOGD(TAG, "Parsing RMC sentence");
+
     if (get_nmea_field(sentence, 1, field, sizeof(field))) {
         parse_nmea_time(field, &current_gps_data.datetime);
     }
@@ -220,6 +228,7 @@ static void parse_rmc(const char *sentence)
     if (get_nmea_field(sentence, 2, field, sizeof(field))) {
         status_valid = (field[0] == 'A');
         current_gps_data.valid = status_valid;
+        ESP_LOGI(TAG, "📋 RMC Status: %c (%s)", field[0], status_valid ? "Active/Valid" : "Void/Invalid");
     }
 
     if (get_nmea_field(sentence, 3, field, sizeof(field)) && strlen(field) > 0) {
@@ -252,6 +261,7 @@ static void parse_rmc(const char *sentence)
     current_gps_data.last_update_ms = esp_timer_get_time() / 1000;
 
     if (status_valid && data_callback) {
+        ESP_LOGI(TAG, "✅ Valid GPS data - triggering callback");
         data_callback(&current_gps_data, data_callback_user_data);
     }
 }
@@ -339,9 +349,14 @@ static void parse_gsv(const char *sentence)
 
 static void parse_nmea_sentence(const char *sentence)
 {
+    // Debug: Log sentence being parsed
+    ESP_LOGD(TAG, "Parsing: %s", sentence);
     
     if (!nmea_verify_checksum(sentence)) {
-        ESP_LOGW(TAG, "Invalid checksum: %s", sentence);
+        uint8_t expected = nmea_checksum(sentence);
+        const char *p = strchr(sentence, '*');
+        uint8_t actual = p ? (uint8_t)strtol(p + 1, NULL, 16) : 0;
+        ESP_LOGW(TAG, "❌ Invalid checksum: %s (expected: %02X, got: %02X)", sentence, expected, actual);
         return;
     }
 
@@ -352,14 +367,17 @@ static void parse_nmea_sentence(const char *sentence)
     if (strstr(sentence, "GGA")) {
         parse_gga(sentence);
     } else if (strstr(sentence, "RMC")) {
+        ESP_LOGI(TAG, "✅ Parsing RMC");
         parse_rmc(sentence);
         
         if (data_callback && current_gps_data.valid) {
             data_callback(&current_gps_data, data_callback_user_data);
         }
     } else if (strstr(sentence, "GSA")) {
+        ESP_LOGD(TAG, "Parsing GSA");
         parse_gsa(sentence);
     } else if (strstr(sentence, "GSV")) {
+        ESP_LOGD(TAG, "Parsing GSV");
         parse_gsv(sentence);
     }
 }
@@ -387,6 +405,11 @@ static void gps_rx_task(void *arg)
                 {
                     int len = uart_read_bytes(gps_uart_num, buffer, event.size, pdMS_TO_TICKS(100));
                     
+                    // Debug: Log raw data received
+                    if (len > 0) {
+                        ESP_LOGI(TAG, "📡 UART received %d bytes", len);
+                    }
+                    
                     for (int i = 0; i < len; i++) {
                         char c = buffer[i];
                         
@@ -398,6 +421,8 @@ static void gps_rx_task(void *arg)
                             
                             if (nmea_idx > 0) {
                                 nmea_buffer[nmea_idx] = '\0';
+                                // Debug: Log complete NMEA sentence
+                                ESP_LOGI(TAG, "📍 NMEA: %s", nmea_buffer);
                                 parse_nmea_sentence(nmea_buffer);
                                 nmea_idx = 0;
                             }
@@ -474,9 +499,12 @@ esp_err_t gps_init_with_config(const gps_config_t *config)
         return ESP_ERR_INVALID_ARG;
     }
     
-    ESP_LOGI(TAG, "Initializing LC76G GNSS module...");
-    ESP_LOGI(TAG, "UART: UART%d, TX: GPIO%d, RX: GPIO%d, Baud: %lu", 
-             config->uart_num, config->tx_pin, config->rx_pin, config->baud_rate);
+    ESP_LOGI(TAG, "Initializing L76K GNSS module...");
+    ESP_LOGI(TAG, "  UART: UART%d", config->uart_num);
+    ESP_LOGI(TAG, "  TX Pin: GPIO%d", config->tx_pin);
+    ESP_LOGI(TAG, "  RX Pin: GPIO%d", config->rx_pin);
+    ESP_LOGI(TAG, "  Baud Rate: %lu", config->baud_rate);
+    ESP_LOGI(TAG, "  Buffer Size: %d", GPS_UART_BUF_SIZE);
 
     gps_uart_num = config->uart_num;
     gps_tx_pin = config->tx_pin;

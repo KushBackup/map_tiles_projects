@@ -5,6 +5,8 @@
  * Display initialization, LCD setup, touch interface, audio system, and button handling
  * are based on official Waveshare ESP32-S3-Touch-LCD-3.49 examples.
  * 
+ * GPS: L76K module (9600 baud, NMEA0183 protocol)
+ * 
  */
 
 #include <stdio.h>
@@ -44,8 +46,8 @@ extern "C" {
 #include "user_map.hpp"
 
 #include "gps_lc76g.h"
-#include "lora_rylr998.h"
-#include "device_config.h"
+// #include "lora_rylr998.h"  // DISABLED: LoRa functionality commented out
+// #include "device_config.h"  // DISABLED: Device config for LoRa
 
 static const char *TAG = "ESP32-S3";
 
@@ -118,7 +120,7 @@ static void create_splash_screen(void)
     
     // Info text
     lv_obj_t *info_label = lv_label_create(left_container);
-    lv_label_set_text(info_label, "\n\n\n\nLC76G GNSS\nGPS/GLONASS");
+    lv_label_set_text(info_label, "\n\n\n\nL76K GNSS\nGPS/BDS/GLONASS");
     lv_obj_set_style_text_font(info_label, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(info_label, lv_color_hex(0x888888), 0);
     lv_obj_set_style_text_align(info_label, LV_TEXT_ALIGN_CENTER, 0);
@@ -165,29 +167,30 @@ static void gps_data_handler(const gps_data_t *data, void *user_data)
     (void)user_data;
 }
 
-static void lora_rx_handler(const lora_rx_msg_t *msg, void *user_data)
-{
-    // Parse GPS data from received message
-    lora_gps_data_t gps_data;
-    if (lora_parse_gps_data(msg, &gps_data)) {
-        double display_lat = gps_data.latitude;
-        double display_lon = gps_data.longitude;
-        
-        // Update remote marker on map with translated coordinates (for display)
-        if (lvgl_lock(100)) {
-            UserMap::update_remote_marker(gps_data.device_id, gps_data.device_type, 
-                                           gps_data.device_name, display_lat, display_lon);
-            lvgl_unlock();
-        }
-    } else {
-        // If not GPS data, print as raw string
-        char rx_str[LORA_MAX_PAYLOAD_LEN + 1];
-        memcpy(rx_str, msg->payload, msg->payload_length);
-        rx_str[msg->payload_length] = '\0';
-        ESP_LOGI(TAG, "📡 RX from Device %u: %s | RSSI=%d dBm, SNR=%d dB",
-                 msg->sender_address, rx_str, msg->rssi, msg->snr);
-    }
-}
+// DISABLED: LoRa RX handler - commented out
+// static void lora_rx_handler(const lora_rx_msg_t *msg, void *user_data)
+// {
+//     // Parse GPS data from received message
+//     lora_gps_data_t gps_data;
+//     if (lora_parse_gps_data(msg, &gps_data)) {
+//         double display_lat = gps_data.latitude;
+//         double display_lon = gps_data.longitude;
+//         
+//         // Update remote marker on map with translated coordinates (for display)
+//         if (lvgl_lock(100)) {
+//             UserMap::update_remote_marker(gps_data.device_id, gps_data.device_type, 
+//                                            gps_data.device_name, display_lat, display_lon);
+//             lvgl_unlock();
+//         }
+//     } else {
+//         // If not GPS data, print as raw string
+//         char rx_str[LORA_MAX_PAYLOAD_LEN + 1];
+//         memcpy(rx_str, msg->payload, msg->payload_length);
+//         rx_str[msg->payload_length] = '\0';
+//         ESP_LOGI(TAG, "📡 RX from Device %u: %s | RSSI=%d dBm, SNR=%d dB",
+//                  msg->sender_address, rx_str, msg->rssi, msg->snr);
+//     }
+// }
 
 static void gps_map_update_task(void *pvParameters)
 {
@@ -264,71 +267,72 @@ static void battery_monitor_task(void *pvParameters)
     }
 }
 
-static void alarm_monitor_task(void *pvParameters)
-{
-    vTaskDelay(pdMS_TO_TICKS(5000));
-    
-    esp_codec_dev_handle_t playback = get_playback_handle();
-    if (!playback) {
-        vTaskDelete(NULL);
-        return;
-    }
-    
-    size_t alarm_bytes_total = alarm_pcm_end - alarm_pcm_start;
-    
-    while (1) {
-        double my_lat, my_lon;
-        UserMap::get_current_location(&my_lat, &my_lon);
-        
-        bool should_alarm = false;
-        int remote_count = UserMap::remote_marker_count;
-        
-        for (int i = 0; i < remote_count; i++) {
-            auto* marker = &UserMap::remote_markers[i];
-            if (marker && marker->latitude != 0.0 && marker->longitude != 0.0) {
-                double distance_km = UserMap::calculate_distance(my_lat, my_lon, 
-                                                                   marker->latitude, marker->longitude);
-                double distance_ft = distance_km * 3280.84;
-                float alarm_threshold = device_get_alarm_threshold();
-                if (distance_ft > alarm_threshold) {
-                    should_alarm = true;
-                    ESP_LOGW(TAG, "ALARM: Device %u is %.1f ft away (threshold: %.1f ft)", 
-                            marker->device_id, distance_ft, alarm_threshold);
-                    break;
-                }
-            }
-        }
-        
-        if (should_alarm) {
-            esp_codec_dev_set_out_vol(playback, 100.0);
-            
-            esp_codec_dev_sample_info_t fs;
-            memset(&fs, 0, sizeof(esp_codec_dev_sample_info_t));
-            fs.sample_rate = 11025;
-            fs.bits_per_sample = 16;
-            fs.channel = 1;
-            
-            if (esp_codec_dev_open(playback, &fs) == ESP_CODEC_DEV_OK) {
-                size_t bytes_write = 0;
-                uint8_t *data_ptr = (uint8_t *)alarm_pcm_start;
-                
-                while (bytes_write < alarm_bytes_total) {
-                    esp_codec_dev_write(playback, data_ptr, 256);
-                    data_ptr += 256;
-                    bytes_write += 256;
-                }
-                
-                esp_codec_dev_close(playback);
-            }
-            
-            // Wait 500ms before checking again
-            vTaskDelay(pdMS_TO_TICKS(500));
-        } else {
-            // No alarm needed, check every 2 seconds
-            vTaskDelay(pdMS_TO_TICKS(2000));
-        }
-    }
-}
+// DISABLED: Alarm monitor task - requires map and LoRa functionality
+// static void alarm_monitor_task(void *pvParameters)
+// {
+//     vTaskDelay(pdMS_TO_TICKS(5000));
+//     
+//     esp_codec_dev_handle_t playback = get_playback_handle();
+//     if (!playback) {
+//         vTaskDelete(NULL);
+//         return;
+//     }
+//     
+//     size_t alarm_bytes_total = alarm_pcm_end - alarm_pcm_start;
+//     
+//     while (1) {
+//         double my_lat, my_lon;
+//         UserMap::get_current_location(&my_lat, &my_lon);
+//         
+//         bool should_alarm = false;
+//         int remote_count = UserMap::remote_marker_count;
+//         
+//         for (int i = 0; i < remote_count; i++) {
+//             auto* marker = &UserMap::remote_markers[i];
+//             if (marker && marker->latitude != 0.0 && marker->longitude != 0.0) {
+//                 double distance_km = UserMap::calculate_distance(my_lat, my_lon, 
+//                                                                    marker->latitude, marker->longitude);
+//                 double distance_ft = distance_km * 3280.84;
+//                 float alarm_threshold = device_get_alarm_threshold();
+//                 if (distance_ft > alarm_threshold) {
+//                     should_alarm = true;
+//                     ESP_LOGW(TAG, "ALARM: Device %u is %.1f ft away (threshold: %.1f ft)", 
+//                             marker->device_id, distance_ft, alarm_threshold);
+//                     break;
+//                 }
+//             }
+//         }
+//         
+//         if (should_alarm) {
+//             esp_codec_dev_set_out_vol(playback, 100.0);
+//             
+//             esp_codec_dev_sample_info_t fs;
+//             memset(&fs, 0, sizeof(esp_codec_dev_sample_info_t));
+//             fs.sample_rate = 11025;
+//             fs.bits_per_sample = 16;
+//             fs.channel = 1;
+//             
+//             if (esp_codec_dev_open(playback, &fs) == ESP_CODEC_DEV_OK) {
+//                 size_t bytes_write = 0;
+//                 uint8_t *data_ptr = (uint8_t *)alarm_pcm_start;
+//                 
+//                 while (bytes_write < alarm_bytes_total) {
+//                     esp_codec_dev_write(playback, data_ptr, 256);
+//                     data_ptr += 256;
+//                     bytes_write += 256;
+//                 }
+//                 
+//                 esp_codec_dev_close(playback);
+//             }
+//             
+//             // Wait 500ms before checking again
+//             vTaskDelay(pdMS_TO_TICKS(500));
+//         } else {
+//             // No alarm needed, check every 2 seconds
+//             vTaskDelay(pdMS_TO_TICKS(2000));
+//         }
+//     }
+// }
 
 static void check_power_source_task(void *pvParameters)
 {
@@ -365,25 +369,26 @@ static void power_button_monitor_task(void *pvParameters)
     }
 }
 
-static void gps_broadcast_task(void *pvParameters)
-{
-    gps_data_t gps_data;
-    vTaskDelay(pdMS_TO_TICKS(10000));
-    
-    while (1) {
-        if (gps_get_data(&gps_data) == ESP_OK && gps_data.valid) {
-            char gps_msg[80];
-            const char *device_name = device_get_local_name();
-            device_type_t device_type = device_get_local_type();
-            snprintf(gps_msg, sizeof(gps_msg), "%s,%d,%.8f,%.8f", 
-                    device_name, (int)device_type, gps_data.latitude, gps_data.longitude);
-            
-            lora_send_string(6, gps_msg);
-        }
-        
-        vTaskDelay(pdMS_TO_TICKS(10000)); // Send every 10 seconds
-    }
-}
+// DISABLED: GPS broadcast task - requires LoRa functionality
+// static void gps_broadcast_task(void *pvParameters)
+// {
+//     gps_data_t gps_data;
+//     vTaskDelay(pdMS_TO_TICKS(10000));
+//     
+//     while (1) {
+//         if (gps_get_data(&gps_data) == ESP_OK && gps_data.valid) {
+//             char gps_msg[80];
+//             const char *device_name = device_get_local_name();
+//             device_type_t device_type = device_get_local_type();
+//             snprintf(gps_msg, sizeof(gps_msg), "%s,%d,%.8f,%.8f", 
+//                     device_name, (int)device_type, gps_data.latitude, gps_data.longitude);
+//             
+//             lora_send_string(6, gps_msg);
+//         }
+//         
+//         vTaskDelay(pdMS_TO_TICKS(10000)); // Send every 10 seconds
+//     }
+// }
 
 #define LCD_BIT_PER_PIXEL 16
 #define BYTES_PER_PIXEL (LV_COLOR_FORMAT_GET_SIZE(LV_COLOR_FORMAT_RGB565))
@@ -566,10 +571,10 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    // Initialize device configuration (ESP32-S3 = KID)
-    device_config_init(DEVICE_TYPE_KID);
-    ESP_LOGI(TAG, "Device configured as: %s (Type: %d)", 
-             device_get_local_name(), device_get_local_type());
+    // DISABLED: Device configuration - required for LoRa functionality
+    // device_config_init(DEVICE_TYPE_KID);
+    // ESP_LOGI(TAG, "Device configured as: %s (Type: %d)", 
+    //          device_get_local_name(), device_get_local_type());
 
     lcd_bl_pwm_bsp_init(LCD_PWM_MODE_255);
     i2c_master_Init();
@@ -690,31 +695,42 @@ extern "C" void app_main(void)
     
     xTaskCreate(battery_monitor_task, "battery_monitor", 3072, NULL, 2, NULL);
     
-    xTaskCreate(alarm_monitor_task, "alarm_monitor", 4096, NULL, 3, NULL);
+    // DISABLED: Alarm monitor task - requires LoRa functionality
+    // xTaskCreate(alarm_monitor_task, "alarm_monitor", 4096, NULL, 3, NULL);
     
     xTaskCreate(power_button_monitor_task, "power_button", 3072, NULL, 2, NULL);
 
     create_splash_screen();
     vTaskDelay(pdMS_TO_TICKS(500));
     
-    update_splash_status("Initializing LoRa...");
-    ESP_LOGI(TAG, "Initializing LoRa module...");
-    esp_err_t lora_err = lora_init();
-    if (lora_err == ESP_OK) {
-        ESP_LOGI(TAG, "LoRa initialized successfully");
-        update_splash_status("LoRa Ready");
-        vTaskDelay(pdMS_TO_TICKS(500));
-        
-        lora_register_rx_callback(lora_rx_handler, NULL);
-    } else {
-        ESP_LOGE(TAG, "Failed to initialize LoRa module");
-        update_splash_status("LoRa Init Failed!");
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
+    // DISABLED: LoRa initialization - commented out
+    // update_splash_status("Initializing LoRa...");
+    // ESP_LOGI(TAG, "Initializing LoRa module...");
+    // esp_err_t lora_err = lora_init();
+    // if (lora_err == ESP_OK) {
+    //     ESP_LOGI(TAG, "LoRa initialized successfully");
+    //     update_splash_status("LoRa Ready");
+    //     vTaskDelay(pdMS_TO_TICKS(500));
+    //     
+    //     lora_register_rx_callback(lora_rx_handler, NULL);
+    // } else {
+    //     ESP_LOGE(TAG, "Failed to initialize LoRa module");
+    //     update_splash_status("LoRa Init Failed!");
+    //     vTaskDelay(pdMS_TO_TICKS(500));
+    // }
 
     update_splash_status("Initializing GPS...");
 
-    ESP_LOGI(TAG, "Initializing GPS LC76G module...");
+    // TEMPORARY: Test UART pins before GPS init
+    ESP_LOGI(TAG, "🔧 Testing UART pins...");
+    gpio_set_direction(GPIO_NUM_3, GPIO_MODE_INPUT);
+    gpio_set_direction(GPIO_NUM_5, GPIO_MODE_OUTPUT);
+    int rx_level = gpio_get_level(GPIO_NUM_3);
+    ESP_LOGI(TAG, "📍 GPIO 3 (RX) level: %d (should be 1 if GPS TX is connected)", rx_level);
+    ESP_LOGI(TAG, "📍 GPIO 5 (TX) configured as output");
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    ESP_LOGI(TAG, "Initializing GPS L76K module...");
     ret = gps_init();
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "GPS module initialized successfully!");
@@ -725,9 +741,11 @@ extern "C" void app_main(void)
         
         gps_register_data_callback(gps_data_handler, NULL);
         
+        // Create GPS map update task
         xTaskCreate(gps_map_update_task, "gps_map_update", 4096, NULL, 4, NULL);
         
-        xTaskCreate(gps_broadcast_task, "gps_broadcast", 4096, NULL, 3, NULL);
+        // DISABLED: GPS broadcast task - requires LoRa functionality
+        // xTaskCreate(gps_broadcast_task, "gps_broadcast", 4096, NULL, 3, NULL);
         
         update_splash_status("Waiting for GPS Fix...");
         ESP_LOGI(TAG, "Waiting for GPS signal...");
@@ -735,9 +753,18 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "Failed to initialize GPS module!");
         update_splash_status("GPS Init Failed!");
         
+        // Fallback: Initialize map with default location
         if (lvgl_lock(-1)) {
+            if (splash_screen) {
+                lv_obj_delete(splash_screen);
+                splash_screen = NULL;
+                status_label = NULL;
+                spinner = NULL;
+            }
+            
             if (!UserMap::init(lv_screen_active())) {
-                printf("Failed to initialize map\n");
+                ESP_LOGE(TAG, "Failed to initialize map");
+                lvgl_unlock();
                 return;
             }
             

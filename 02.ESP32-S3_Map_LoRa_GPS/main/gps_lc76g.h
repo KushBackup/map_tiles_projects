@@ -1,4 +1,4 @@
-/* LC76G GPS module interface */
+/* L76K GPS module interface */
 
 #pragma once
 
@@ -14,7 +14,7 @@ extern "C" {
 #define GPS_UART_NUM            UART_NUM_2
 #define GPS_UART_TX_PIN         (5)
 #define GPS_UART_RX_PIN         (3)
-#define GPS_UART_BAUD_RATE      (115200)
+#define GPS_UART_BAUD_RATE      (9600)  // Testing 9600
 #define GPS_UART_BUF_SIZE       (2048)
 
 #define GPS_MAX_NMEA_LEN        (256)
